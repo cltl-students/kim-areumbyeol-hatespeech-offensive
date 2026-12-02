@@ -1,8 +1,9 @@
+from __future__ import annotations
 import functools
 import json
 import logging
 from pathlib import Path
-from typing import Tuple, Any, Dict
+from typing import Any, Dict, Tuple
 
 import click
 import evaluate
@@ -10,186 +11,184 @@ import numpy as np
 import torch
 import wandb
 from accelerate import Accelerator
-from datasets import Metric
+from datasets import load_dataset
 from sklearn.metrics import confusion_matrix
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import set_seed, AutoModelForSequenceClassification
+from transformers import set_seed, AutoModelForSequenceClassification, AutoTokenizer
 
 from hs_generalization.train import get_dataloader, combine_compute
-from hs_generalization.utils import load_config, get_dataset
-
-import click #AK
-from hs_generalization.utils import load_config #AK
+from hs_generalization.modes import Mode, num_labels_for, apply_eval_scheme, projection_for
+from hs_generalization.utils import get_dataset, load_config
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("root")
 
 
-def evaluate_data(
-        model: Any,
-        dataloader: DataLoader,
-        metric: Metric,
-        device: str,
-) -> Tuple[np.float_, Dict, Any, Any, Any, Any]:
-    """Function for running model on evaluation or test set.
-    In this function, the model loaded from checkpoint is applied on the evaluation or test set from a dataloader.
-    Loss and accuracy are tracked as well.
-    Args:
-        model (Model): Model that is being trained.:
-        dataloader (DataLoader): Object that will load the training data.
-        metric (Metric): Metric that is being tracked.
-        device (str): Device on which training will be done.
-    Returns:
-        eval_loss (float): Average loss over the whole validation set.
-        eval_accuracy (float): Average accuracy over the whole validation set.
-    """
+def evaluate_loop(
+    model: Any,
+    dataloader: DataLoader,
+    metric: Any,
+    device: str,
+    project_logits_to_eval,  # Callable: logits -> predicted eval labels
+    compute_loss: bool = True,
+) -> Tuple[float, Dict, Any, Any, Any, Any]:
     model.eval()
 
-    predictions = torch.tensor([])
-    references = torch.tensor([])
-    confidences = torch.tensor([])
+    preds = torch.tensor([], dtype=torch.long)
+    refs = torch.tensor([], dtype=torch.long)
+    confs = torch.tensor([])
 
+    losses = []
     with torch.no_grad():
-        losses = []
-        for step, batch in enumerate(tqdm(dataloader)):
+        for _, batch in enumerate(tqdm(dataloader)):
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
-            labels = batch["labels"].to(device)
 
+            # The loss is only meaningful (and only safe to compute) when the reference labels
+            # live in the same label space the model was trained on.
+            labels = batch["labels"].to(device) if compute_loss else None
             outputs = model(input_ids, attention_mask=attention_mask, labels=labels)
+            y_hat_eval = project_logits_to_eval(outputs.logits)
 
-            predictions = torch.cat([predictions, outputs.logits.argmax(dim=-1).to("cpu")])
-            references = torch.cat([references, batch["labels"].to("cpu")])
-            confidences = torch.cat([confidences, outputs.logits.softmax(dim=-1).to("cpu")])
+            preds = torch.cat([preds, y_hat_eval.to("cpu")])
+            refs = torch.cat([refs, batch["labels"].to("cpu")])
+            confs = torch.cat([confs, outputs.logits.softmax(dim=-1).to("cpu")])
 
-            losses.append(outputs.loss.detach().cpu().numpy())
+            if compute_loss:
+                losses.append(outputs.loss.detach().cpu().numpy())
 
-    eval_loss = np.mean(losses)
-    score_micro = metric.compute(predictions=predictions, references=references, average="micro")
-    score_macro = metric.compute(predictions=predictions, references=references, average="macro")
-    metrics_micro = {f"eval_micro_{name}": val for name, val in score_micro.items()}
-    metrics_macro = {f"eval_macro_{name}": val for name, val in score_macro.items()}
+    eval_loss = float(np.mean(losses)) if losses else float("nan")
+    score_micro = metric.compute(predictions=preds, references=refs, average="micro")
+    score_macro = metric.compute(predictions=preds, references=refs, average="macro")
+    metrics_micro = {f"eval_micro_{k}": v for k, v in score_micro.items()}
+    metrics_macro = {f"eval_macro_{k}": v for k, v in score_macro.items()}
     metrics = metrics_micro | metrics_macro
+    cm = confusion_matrix(refs, preds)
 
-    cm = confusion_matrix(references, predictions)
-    return eval_loss, metrics, predictions.int().tolist(), cm, confidences.tolist(), references.int().tolist()
+    return eval_loss, metrics, preds.int().tolist(), cm, confs.tolist(), refs.int().tolist()
 
 
-
-@click.command()
-@click.option("-c", "--config-path", "config_path", required=True, type=str)
-@click.option("--seed", type=int, default=None, help="Seed number to update config paths") #AK
-@click.option("--checkpoint", type=str, default=None, help="Override checkpoint path") #AK
-
-def main(config_path: str, seed: int, checkpoint: str): #AK
-    """Function that executes the entire training pipeline.
-    This function takes care of loading and processing the config file, initializing the model, dataset, optimizer, and
-    other utilities for the entire training job.
-    Args:
-        config_path (str): path to the config file for the training experiment.
+@click.command(context_settings=dict(show_default=True))
+@click.option("-c", "--config-path", required=True, type=str, help="Path to test/eval config JSON.")
+@click.option("--dataset", type=click.Choice(["davidson", "hatecheck_xr"]), default="davidson",
+              help="Which test set to evaluate on.")
+@click.option("--eval-mode", type=click.Choice([m.value for m in Mode]),
+              default=Mode.three_class.value,
+              help="How to score the ground-truth labels.")
+@click.option("--train-mode", type=click.Choice([m.value for m in Mode]),
+              default=Mode.three_class.value,
+              help="Label space the checkpoint was trained on (used to project logits).")
+@click.option("--seed", type=int, default=None, help="Seed; expands any {seed} placeholders in config.")
+@click.option("--checkpoint", type=str, default=None, help="Override checkpoint path.")
+@click.option("--hatecheck-csv", type=str, default="datasets/hatecheck-xr/hatecheck-xr.csv",
+              help="Only used with --dataset hatecheck_xr.")
+def main(config_path: str, dataset: str, eval_mode: str, train_mode: str,
+         seed: int | None, checkpoint: str | None, hatecheck_csv: str):
+    """
+    Unified evaluator for Davidson dataset (test split) and HateCheck-XR (CSV).
     """
     config = load_config(config_path)
 
-    #AK: If the --seed argument is provided, update checkpoint and output paths.
+    # Seed + path placeholders (only formats keys that are present in the config).
     if seed is not None:
-        config["pipeline"]["seed"] = int(config["pipeline"]["seed"].format(seed=seed))
-        config["task"]["checkpoint"] = config["task"]["checkpoint"].format(seed=seed)
-        config["pipeline"]["output_predictions"] = config["pipeline"]["output_predictions"].format(seed=seed)
-        config["wandb"]["run_name"] = config["wandb"]["run_name"].format(seed=seed)
+        for top, key in [
+            ("pipeline", "seed"), ("task", "checkpoint"),
+            ("pipeline", "output_predictions"), ("wandb", "run_name"),
+        ]:
+            if top in config and key in config[top]:
+                config[top][key] = str(config[top][key]).format(seed=seed)
+        config["pipeline"]["seed"] = int(config["pipeline"].get("seed", seed))
 
-    # AK: Override checkpoint if provided 
     if checkpoint is not None:
         config["task"]["checkpoint"] = checkpoint
 
+    if "{seed}" in str(config["pipeline"].get("seed", "")) or "{seed}" in str(config["task"].get("checkpoint", "")):
+        raise click.UsageError("The config contains '{seed}' placeholders; pass --seed to expand them.")
 
+    # Init reproducibility and logging
+    config["pipeline"]["seed"] = int(config["pipeline"]["seed"])
     set_seed(config["pipeline"]["seed"])
     torch.backends.cudnn.deterministic = True
-
     wandb.init(config=config, project=config["wandb"]["project_name"], name=config["wandb"]["run_name"],
-               mode="offline"  #AK This forces WandB to run in offline mode; added it to stop typing 3 ("don't visualize")
-               )
+               mode=config["wandb"].get("mode", "disabled"))
 
     accelerator = Accelerator()
-    device = accelerator.device
+    device = config["pipeline"].get("device", accelerator.device)
 
-    # Get values from config.
     model_name = config["task"]["model_name"]
     dataset_name = config["task"]["dataset_name"]
     dataset_directory = config["task"].get("dataset_directory")
-    checkpoint_path = config["task"]["checkpoint"]
-    device = config["pipeline"].get("device", device)
     padding = config["processing"]["padding"]
 
-    # Load dataset and dataloaders.
-    dataset, tokenizer = get_dataset(
-        dataset_name,
-        model_name,
-        padding=padding,
-        tokenize=True,
-        batched=True,
-        return_tokenizer=True,
-        dataset_directory=dataset_directory,
-    )
-    dataset = dataset["test"]
+    # ---------- Load test data ----------
+    if dataset == "davidson":
 
+        ds, tokenizer = get_dataset(
+            dataset_name,
+            model_name,
+            padding=padding,
+            tokenize=True,
+            batched=True,
+            return_tokenizer=True,
+            dataset_directory=dataset_directory,
+        )
+        ds = ds["test"]
+    else:
+        # for HateCheck-XR
+        raw = load_dataset(
+            "csv",
+            data_files={"test": [hatecheck_csv]},
+            delimiter=";",
+            encoding="utf-8-sig",
+            download_mode="force_redownload",
+        )["test"]
 
-#-----------------------------------------------------------------------------------------------------------------
-    # for 3classes-3classes: let it be without edits from the original
+        label_map = {"hateful": 0, "offensive": 1, "clean": 2}  # base encoding
+        def unify(ex):
+            return {"text": ex["test_case"], "labels": label_map[ex["label_gold"]]}
+        ds = raw.map(unify, remove_columns=raw.column_names)
 
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        ds = ds.map(lambda x: tokenizer(x["text"].lower(),
+                                        truncation=True,
+                                        max_length=config["processing"].get("max_seq_length", 512),
+                                        padding=padding),
+                    batched=False)
+        ds.set_format(type="torch", columns=["input_ids", "attention_mask", "labels"])
 
+    # Apply the evaluation label scheme to references.
+    ds = apply_eval_scheme(ds, Mode(eval_mode))
 
-    #--HATE vs NON-HATE EVAL: take all examples, but merge 1+2 -> non-hate(1) ---
-   # def merge_to_non_hate(example):
-        # Davidson: 0=hate, 1=offensive, 2=clean
-  #      example["labels"] = 0 if example["labels"] == 0 else 1
-    #    return example
-   # dataset = dataset.map(merge_to_non_hate)
-
-
-    #--Not Clean vs Clean EVAL: take all examples, but merge 0+1 -> non-clean (0), clean(2) becomes 1 ---
-    def merge_to_non_clean(example):
-        # Davidson: 0=hate, 1=offensive, 2=clean
-        example["labels"] = 1 if example["labels"] == 2 else 0
-        return example
-    dataset = dataset.map(merge_to_non_clean)
-
-
-
-
-    #-- For Hate vs Clean testing on Hate vs Clean----------------
-    # PURE BINARY EVAL FOR Hate vs Clean tested on Hate vs Clean: DROP offensive (orig label 1)
-   # dataset = dataset.filter(lambda ex: ex["labels"] != 1) #remove offensive
-    # then REMAP the remaining labels: hate 0->hate(0), clean 2->clean(1)
-  #  def merge_labels(example):
-        # Davidson: 0=hate, 1=offensive, 2=neither
-     #   example["labels"] = 0 if example["labels"] == 0 else 1
-    #   return example
-   # dataset = dataset.map(merge_labels)
-
-
-
+    # ---------- Dataloader ----------
     batch_size = config["pipeline"]["batch_size"]
-    dataloader = get_dataloader(dataset, tokenizer, batch_size, padding)
+    dataloader = get_dataloader(ds, tokenizer, batch_size, padding)
 
-    # Load metric, model, optimizer, and learning rate scheduler.
+    # ---------- Metric & model ----------
     metric = evaluate.combine(["accuracy", "f1", "precision", "recall"])
     metric.compute = functools.partial(combine_compute, metric)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=config["task"]["num_labels"])
-    checkpoint = torch.load(checkpoint_path, map_location=torch.device(device))
-    model.load_state_dict(checkpoint["model"])
+
+    # IMPORTANT: model head size must match how the model was trained, not eval space.
+    n_train_labels = num_labels_for(Mode(train_mode))
+    model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=n_train_labels)
+
+    ckpt = torch.load(config["task"]["checkpoint"], map_location=torch.device(device))
+    model.load_state_dict(ckpt["model"])
     model.to(device)
 
-    logger.info(f" Device: {device}.")
-    logger.info(" Starting evaluating model on the data.")
-    eval_loss, eval_accuracy, predictions, cm, confidences, references = evaluate_data(model, dataloader, metric, device)
-    logger.info(f" Average Loss: {eval_loss}, Average Accuracy: {eval_accuracy}")
+    # ---------- Evaluation ----------
+    project_logits = projection_for(Mode(train_mode), Mode(eval_mode))
+    logger.info(f"Device: {device}. Starting evaluation on '{dataset}' with eval_mode={eval_mode}, train_mode={train_mode}")
+    eval_loss, metrics, predictions, cm, confidences, references = evaluate_loop(
+        model, dataloader, metric, device, project_logits, compute_loss=(train_mode == eval_mode)
+    )
+    logger.info(f"Average Loss: {eval_loss}, Metrics: {metrics}")
 
     save_dict = {
         "confusion_matrix": cm.tolist(),
         "predictions": predictions,
         "average_loss": float(eval_loss),
-        "results": eval_accuracy,
+        "results": metrics,
         "confidences": confidences,
         "references": references,
     }
@@ -197,13 +196,11 @@ def main(config_path: str, seed: int, checkpoint: str): #AK
     if "output_predictions" in config["pipeline"]:
         p = Path(config["pipeline"]["output_predictions"]).parent
         p.mkdir(exist_ok=True, parents=True)
-
         with open(config["pipeline"]["output_predictions"], "w") as f:
             json.dump(save_dict, f)
 
     wandb.log(save_dict)
-
-    wandb.finish()#AK
+    wandb.finish()
 
 if __name__ == "__main__":
     main()

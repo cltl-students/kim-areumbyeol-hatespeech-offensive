@@ -1,0 +1,33 @@
+{
+  "pipeline": {
+    "seed": 5,
+    "output_directory": "outputs/davidson/RoBERTa-base/3class",
+    "train_batch_size": 16,
+    "validation_batch_size": 16,
+    "n_epochs": 5,
+    "logging_freq": 100,
+    "mixed_precision": "fp16"
+  },
+  "task": {
+    "model_name": "roberta-base",
+    "dataset_name": "davidson",
+    "dataset_directory": "datasets/davidson",
+    "train_mode": "3class"
+  },
+  "optimizer": {
+    "learning_rate": 5e-5,
+    "learning_rate_scheduler": "linear",
+    "weight_decay": 0.1,
+    "num_warmup_steps": 247,
+    "gradient_accumulation_steps": 2,
+    "adam_beta1": 0.9,
+    "adam_beta2": 0.98,
+    "adam_epsilon": 1e-6
+  },
+  "processing": { "padding": false },
+  "wandb": {
+    "project_name": "hs-generalization",
+    "run_name": "davidson_3class_seed5",
+    "mode": "disabled"
+  }
+}
